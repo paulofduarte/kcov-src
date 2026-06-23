@@ -29,6 +29,17 @@
 
 using namespace kcov;
 
+// kcov-src debug-hang: unconditional, flushed stderr tracing to bisect the CI hang.
+#include <cstdio>
+#define KDBG(...)                                                                                  \
+	do                                                                                             \
+	{                                                                                              \
+		fprintf(stderr, "[kdbg main:%d] ", __LINE__);                                              \
+		fprintf(stderr, __VA_ARGS__);                                                              \
+		fputc('\n', stderr);                                                                       \
+		fflush(stderr);                                                                            \
+	} while (0)
+
 extern GeneratedData kcov_system_library_data;
 
 static IEngine *g_engine;
@@ -213,6 +224,7 @@ static int runMergeMode()
 
 static int runKcov(IConfiguration::RunMode_t runningMode)
 {
+	KDBG("runKcov: begin, mode=%d", (int)runningMode);
 	IConfiguration &conf = IConfiguration::getInstance();
 
 	std::string file = conf.keyAsString("binary-path")
@@ -331,22 +343,29 @@ static int runKcov(IConfiguration::RunMode_t runningMode)
 	if (conf.keyAsInt("daemonize-on-first-process-exit"))
 		daemonize();
 
+	KDBG("runKcov: setupParser");
 	parser->setupParser(&filter);
+	KDBG("runKcov: output.start");
 	output.start();
+	KDBG("runKcov: solibHandler.startup");
 	solibHandler.startup();
 
 	int ret = 0;
 
 	if (runningMode != IConfiguration::MODE_REPORT_ONLY)
 	{
+		KDBG("runKcov: collector.run begin");
 		ret = collector.run(file);
+		KDBG("runKcov: collector.run returned %d", ret);
 	}
 	else
 	{
 		parser->parse();
 	}
 
+	KDBG("runKcov: do_cleanup begin (writes reports)");
 	do_cleanup();
+	KDBG("runKcov: do_cleanup done, returning %d", ret);
 
 	return ret;
 }
@@ -580,10 +599,12 @@ static int runSystemModeReport()
 
 int main(int argc, const char *argv[])
 {
+	KDBG("main: begin argc=%d", argc);
 	IConfiguration &conf = IConfiguration::getInstance();
 
 	if (!conf.parse(argc, argv))
 		return 1;
+	KDBG("main: configuration parsed");
 
 	IConfiguration::RunMode_t runningMode =
 			(IConfiguration::RunMode_t) conf.keyAsInt("running-mode");

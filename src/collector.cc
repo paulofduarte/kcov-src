@@ -12,6 +12,17 @@
 
 using namespace kcov;
 
+// kcov-src debug-hang: unconditional, flushed stderr tracing to bisect the CI hang.
+#include <cstdio>
+#define KDBG(...)                                                                                  \
+	do                                                                                             \
+	{                                                                                              \
+		fprintf(stderr, "[kdbg collector:%d] ", __LINE__);                                         \
+		fprintf(stderr, __VA_ARGS__);                                                              \
+		fputc('\n', stderr);                                                                       \
+		fflush(stderr);                                                                            \
+	} while (0)
+
 class Collector : public ICollector,
 		public IFileParser::ILineListener,
 		public IEngine::IEventListener
@@ -36,25 +47,36 @@ public:
 
 	int run(const std::string &filename)
 	{
+		KDBG("run: begin, engine.start(%s)", filename.c_str());
 		if (!m_engine.start(*this, filename))
 		{
 			error("Can't start/attach to %s", filename.c_str());
 			return -1;
 		}
+		KDBG("run: engine.start ok, parsing to register breakpoints");
 
 		// This will set all breakpoints
 		m_fileParser.parse();
+		KDBG("run: parse done, entering continueExecution loop");
 
+		unsigned long iter = 0;
 		while (1)
 		{
+			if (iter < 10 || iter % 200 == 0)
+				KDBG("run: loop iter=%lu, continueExecution", iter);
 			bool shouldContinue = m_engine.continueExecution();
 
 			tick();
 
 			if (!shouldContinue)
+			{
+				KDBG("run: continueExecution returned false at iter=%lu", iter);
 				break;
+			}
+			iter++;
 		}
 
+		KDBG("run: loop exited, exitCode=%d", m_exitCode);
 		return m_exitCode;
 	}
 
@@ -171,6 +193,12 @@ private:
 	// From IFileParser
 	void onLine(const std::string &file, unsigned int lineNr, uint64_t addr)
 	{
+		static unsigned long s_onLineCount = 0;
+		if (s_onLineCount < 5 || s_onLineCount % 2000 == 0)
+			KDBG("onLine #%lu: addr=0x%llx line=%u file=%s",
+					s_onLineCount, (unsigned long long) addr, lineNr, file.c_str());
+		s_onLineCount++;
+
 		if (!m_filter.runFilters(file))
 		{
 			return;

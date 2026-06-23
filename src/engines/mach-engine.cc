@@ -42,6 +42,17 @@
 using namespace kcov;
 extern char** environ;
 
+// kcov-src debug-hang: unconditional, flushed stderr tracing to bisect the CI hang.
+#include <cstdio>
+#define KDBG(...)                                                                                  \
+    do                                                                                             \
+    {                                                                                              \
+        fprintf(stderr, "[kdbg mach:%d] ", __LINE__);                                              \
+        fprintf(stderr, __VA_ARGS__);                                                              \
+        fputc('\n', stderr);                                                                       \
+        fflush(stderr);                                                                            \
+    } while (0)
+
 extern "C" boolean_t mach_exc_server(mach_msg_header_t* InHeadP, mach_msg_header_t* OutHeadP);
 
 namespace
@@ -146,6 +157,7 @@ public:
 
     void childExit()
     {
+        KDBG("childExit: SIGCHLD received, deallocating exception port");
         // Deallocate the mach port to let the syscall in continueExecution loose
         mach_port_mod_refs(mach_task_self(), target_exception_port, MACH_PORT_RIGHT_RECEIVE, -1);
         mach_port_deallocate(mach_task_self(), target_exception_port);
@@ -159,6 +171,9 @@ public:
                                           mach_exception_data_t codes,
                                           mach_msg_type_number_t num_codes)
     {
+        KDBG("CatchMachExceptionRaise: type=0x%x code0=0x%llx",
+             (unsigned)exception_type,
+             (unsigned long long)codes[0]);
         kcov_debug(BP_MSG, "Mach exception 0x%x, 0x%llx\n", exception_type, codes[0]);
         if (exception_type == EXC_SOFTWARE && codes[0] == EXC_SOFT_SIGNAL)
         {
@@ -221,7 +236,9 @@ private:
         if (IConfiguration::getInstance().keyAsInt("running-mode") !=
             IConfiguration::MODE_REPORT_ONLY)
         {
+            KDBG("registerBreakpoint: new addr=0x%lx aligned=0x%lx -> peekWord", addr, getAligned(addr));
             data = peekWord(getAligned(addr));
+            KDBG("registerBreakpoint: peekWord ok addr=0x%lx data=0x%x", addr, data);
         }
         m_instructionMap[addr] = data;
         m_pendingBreakpoints.insert(addr);
@@ -234,6 +251,7 @@ private:
 
     bool start(IEventListener& listener, const std::string& executable) final
     {
+        KDBG("start: begin, executable=%s", executable.c_str());
         m_listener = &listener;
 
         if (IConfiguration::getInstance().keyAsInt("attach-pid") != 0)
@@ -271,8 +289,11 @@ private:
         }
 
         posix_spawnattr_destroy(&attr);
+        KDBG("start: posix_spawn ok, child pid=%d", (int)m_pid);
 
+        KDBG("start: calling task_for_pid");
         auto kret = task_for_pid(mach_task_self(), m_pid, &m_task);
+        KDBG("start: task_for_pid returned kret=%d task=0x%x", (int)kret, (unsigned)m_task);
         if (kret != KERN_SUCCESS)
         {
             auto kcov_path = get_real_path(conf.keyAsString("kcov-binary-path"));
@@ -296,9 +317,12 @@ private:
 
         if (!conf.keyAsInt("is-go-binary"))
         {
+            KDBG("start: findImageAddress begin");
             m_imageBase = findImageAddress();
+            KDBG("start: findImageAddress -> 0x%llx", (unsigned long long)m_imageBase);
         }
 
+        KDBG("start: task_get_exception_ports");
         rv = task_get_exception_ports(m_task,
                                       EXC_MASK_ALL,
                                       saved_masks,
@@ -330,6 +354,7 @@ private:
         }
 
         // Receive exceptions (signals + breakpoints) from the debugged process
+        KDBG("start: task_set_exception_ports");
         rv = task_set_exception_ports(m_task,
                                       EXC_MASK_ALL & ~EXC_MASK_RESOURCE,
                                       target_exception_port,
@@ -344,7 +369,9 @@ private:
         // Handle when the child exits (yes, ugly...)
         signal(SIGCHLD, onSigchld);
 
+        KDBG("start: ptrace PT_ATTACHEXC pid=%d", (int)m_pid);
         rv = ptrace(PT_ATTACHEXC, m_pid, 0, 0);
+        KDBG("start: ptrace returned rv=%d errno=%d", rv, errno);
         if (rv != 0)
         {
             error("ptrace error %d, errno %d\n", rv, errno);
@@ -352,12 +379,15 @@ private:
         }
 
 
+        KDBG("start: returning true");
         return true;
     }
 
     bool continueExecution() final
     {
+        KDBG("continueExecution: begin, %zu breakpoints pending", m_pendingBreakpoints.size());
         setupAllBreakpoints();
+        KDBG("continueExecution: breakpoints armed, waiting on mach_msg RCV (indefinite)");
 
         char req[128], rpl[128]; /* request and reply buffers */
 
@@ -370,6 +400,8 @@ private:
                             MACH_MSG_TIMEOUT_NONE,   /* wait indefinitely */
                             MACH_PORT_NULL);         /* notify port, unused */
 
+        KDBG("continueExecution: mach_msg RCV returned krt=0x%x", (unsigned)krt);
+
         if (krt == KERN_SUCCESS)
         {
             task_suspend(m_task);
@@ -379,6 +411,7 @@ private:
             boolean_t message_parsed_correctly =
 
                 mach_exc_server((mach_msg_header_t*)req, (mach_msg_header_t*)rpl);
+            KDBG("continueExecution: mach_exc_server parsed=%d", (int)message_parsed_correctly);
 
             if (!message_parsed_correctly)
             {
@@ -388,11 +421,13 @@ private:
         }
         else
         {
+            KDBG("continueExecution: RCV failed (krt=0x%x) -> ev_exit", (unsigned)krt);
             m_listener->onEvent(IEngine::Event(ev_exit, 0));
             return false;
         }
 
         /* resume all threads in the process before replying to the exception */
+        KDBG("continueExecution: task_resume + send reply");
         task_resume(m_task);
         /* reply to the exception */
 
@@ -417,6 +452,7 @@ private:
     // From vm-demo.git
     vm_address_t findImageAddress()
     {
+        KDBG("findImageAddress: scanning vm regions");
         kern_return_t kr;
         vm_address_t image_addr = 0;
         int headers_found = 0;
@@ -463,6 +499,7 @@ private:
             exit(-1);
         }
 
+        KDBG("findImageAddress: image at 0x%llx", (unsigned long long)image_addr);
         return image_addr;
     }
 
@@ -507,7 +544,13 @@ private:
         // FIXME! Is this really true?
         auto patch_addr = m_imageBase + (aligned_addr & 0xffffffff);
 
+        KDBG("peekWord: vm_read task=0x%x patch_addr=0x%llx imageBase=0x%llx aligned=0x%llx",
+             (unsigned)m_task,
+             (unsigned long long)patch_addr,
+             (unsigned long long)m_imageBase,
+             (unsigned long long)aligned_addr);
         auto kr = vm_read_overwrite(m_task, patch_addr, sizeof(val), (vm_offset_t)&val, &size);
+        KDBG("peekWord: vm_read returned kr=%d size=%zu val=0x%x", (int)kr, size, val);
         if (kr != KERN_SUCCESS)
         {
             panic("vm_read_overwrite failed for peekWord for addr 0x%llx, msg: %s",
